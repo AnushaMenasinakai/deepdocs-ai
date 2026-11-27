@@ -18,6 +18,27 @@ combined_checks = importlib.util.module_from_spec(combined_spec)
 combined_spec.loader.exec_module(combined_checks)
 
 
+class ApplicationRunnerContractTests(unittest.TestCase):
+    def test_application_mode_is_opt_in_and_keeps_bounds(self):
+        script = (ROOT / 'run.sh').read_text()
+        self.assertIn('--application-only) export ACCEPTANCE_MODE=application', script)
+        self.assertIn('Unknown harness mode', script)
+        self.assertIn('build_args=(--target application)', script)
+        self.assertIn('--memory 256m --memory-swap 256m', script)
+        self.assertIn('resource_args=(--memory 768m --memory-swap 768m --tmpfs /tmp:rw,nosuid,noexec,size=64m,mode=1777)', script)
+        self.assertIn('resource_args=(--memory 256m --memory-swap 256m --tmpfs /tmp:rw,nosuid,noexec,size=16m,mode=1777)', script)
+        self.assertIn('300s docker run', script)
+        self.assertIn('d7-owner.json', script)
+        self.assertIn('validate_application(recovery)', script)
+
+    def test_default_docker_stage_still_runs_recovery(self):
+        dockerfile = (ROOT / 'Dockerfile').read_text()
+        self.assertIn(' AS application', dockerfile)
+        self.assertTrue(dockerfile.rstrip().endswith('CMD ["python", "smoke.py"]'))
+        self.assertIn('application_acceptance.py', dockerfile)
+        self.assertNotIn('package_model.py', dockerfile)
+
+
 class CombinedHarnessTests(unittest.TestCase):
     def test_lost_ack_occurs_after_commit_without_replay(self):
         from contextlib import contextmanager

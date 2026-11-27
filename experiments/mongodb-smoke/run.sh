@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 umask 077
+[[ $# -le 1 ]] || { echo 'Unexpected harness arguments'; exit 2; }
+case "${1:-}" in
+  --application-only) export ACCEPTANCE_MODE=application ;;
+  ''|--cleanup|--verify-evidence|--sources) ;;
+  *) echo 'Unknown harness mode'; exit 2 ;;
+esac
+export ACCEPTANCE_MODE="${ACCEPTANCE_MODE:-recovery}"
+[[ "$ACCEPTANCE_MODE" == recovery || "$ACCEPTANCE_MODE" == application ]]
 # Host-only, standard-library evidence/cleanup utilities. No application imports.
 if [[ "${1:-}" == --cleanup || "${1:-}" == --verify-evidence || "${1:-}" == --sources ]]; then
 python3 - "$1" <<'HOSTPY'
@@ -20,6 +28,29 @@ EXPECTED = {
     'publication_maintenance_stale_heartbeat_changed_review_', 'publication_real_rollback_retains_capacity_',
     'publication_matching_metadata_simulated_ack_idempotency_', 'deletion_orphan_vector_claim_maintenance_rejection_',
     'deletion_real_rollback_', 'deletion_simulated_ack_exactly_once_release_')}
+APPLICATION = os.environ.get('ACCEPTANCE_MODE') == 'application'
+if APPLICATION:
+    SOURCES = sorted(set(SOURCES + [str(p).replace('\\', '/') for p in Path('backend').glob('*.py')]
+        + ['backend/requirements.txt'] + ['experiments/mongodb-smoke/' + n for n in
+        ('application_acceptance.py', 'application_fixture.py', 'application_acceptance.md')]))
+
+def validate_application(value):
+    expected = {'test_a1_upload_restart_reprocess_owner_isolation',
+        'test_a2_owned_application_interruption_and_reviewed_recovery',
+        'test_a3_parser_cancellation_retains_lease_until_child_exit',
+        'test_a3_abrupt_owned_parser_exit_is_not_success'}
+    require(value.get('mode') == 'application' and value.get('complete') is True, 'application_incomplete')
+    rows = value.get('tests', [])
+    require(len(rows) == 4 and {r['name'] for r in rows} == expected and
+            all(r['outcome'] == 'passed' for r in rows), 'application_tests_failed')
+    require(value.get('boundaries') == ['stored', 'published'], 'application_boundaries_missing')
+    require(value.get('subtests') == [{'boundary': b, 'outcome': 'passed'} for b in ('stored', 'published')],
+            'application_subtests_failed')
+    require(value.get('failures') == 0 and value.get('errors') == 0 and value.get('skipped') == 0,
+            'application_result_failed')
+    owners = value.get('owners')
+    require(type(owners) is list and len(owners) > 0 and all(
+        r.get('stopped') is True and r.get('provider_attempts') == [] for r in owners), 'application_ownership_failed')
 
 def require(condition, reason):
     if not condition:
@@ -60,7 +91,7 @@ def targets(test_id):
 def validate_evidence(directory, root, actual_sha, expected_sha, test_id):
     require(re.fullmatch('[0-9a-f]{40}', actual_sha) is not None and actual_sha == expected_sha, 'commit_mismatch')
     source, resource, recovery, execution, cleanup = [read_evidence(directory, n + '.json')
-        for n in ('sources', 'resources', 'recovery', 'execution', 'cleanup')]
+        for n in ('sources', 'resources', 'application' if APPLICATION else 'recovery', 'execution', 'cleanup')]
     require(source.get('commit') == actual_sha and source.get('sha256') == source_hashes(root), 'source_manifest_mismatch')
     for measured, required, limit in (
         ('available_memory_bytes', 'required_memory_bytes', 4 * 2**30),
@@ -68,19 +99,22 @@ def validate_evidence(directory, root, actual_sha, expected_sha, test_id):
         ('dbpath_available_kib', 'dbpath_required_kib', 614400)):
         require(type(resource.get(required)) is int and resource[required] == limit and
                 integer(resource.get(measured), limit, 2**60), 'resource_preflight_invalid')
+    if APPLICATION:
+        validate_application(recovery)
     require(recovery.get('mongodb_version') == '8.0.38' and type(recovery.get('replica_members')) is int and
             recovery['replica_members'] == 1 and recovery.get('tls_scoped_identity_verified') is True, 'topology_invalid')
-    require(recovery.get('scope') == 'real_transactions_gridfs_primitives' and
-            recovery.get('acknowledgement_loss') == 'simulated_after_real_commit' and
-            recovery.get('concurrency') == 'separate_authenticated_clients_server_write_conflict', 'coverage_identity_invalid')
-    rows = recovery.get('scenarios')
-    require(type(rows) is list and len(rows) == 20, 'scenario_inventory_invalid')
-    require(all(type(r) is dict and type(r.get('name')) is str for r in rows), 'scenario_structure')
-    names = [r['name'] for r in rows]
-    require(len(set(names)) == 20 and set(names) == EXPECTED, 'scenario_identity_invalid')
-    require(all(r.get('outcome') == 'passed' and duration(r.get('seconds'), 300) for r in rows), 'scenario_not_passed')
-    for name, expected in {'passed': 20, 'failed': 0, 'skipped': 0, 'planned': 20, 'not_run': 0}.items():
-        require(type(recovery.get(name)) is int and recovery[name] == expected, 'scenario_counts_invalid')
+    if not APPLICATION:
+        require(recovery.get('scope') == 'real_transactions_gridfs_primitives' and
+                recovery.get('acknowledgement_loss') == 'simulated_after_real_commit' and
+                recovery.get('concurrency') == 'separate_authenticated_clients_server_write_conflict', 'coverage_identity_invalid')
+        rows = recovery.get('scenarios')
+        require(type(rows) is list and len(rows) == 20, 'scenario_inventory_invalid')
+        require(all(type(r) is dict and type(r.get('name')) is str for r in rows), 'scenario_structure')
+        names = [r['name'] for r in rows]
+        require(len(set(names)) == 20 and set(names) == EXPECTED, 'scenario_identity_invalid')
+        require(all(r.get('outcome') == 'passed' and duration(r.get('seconds'), 300) for r in rows), 'scenario_not_passed')
+        for name, expected in {'passed': 20, 'failed': 0, 'skipped': 0, 'planned': 20, 'not_run': 0}.items():
+            require(type(recovery.get(name)) is int and recovery[name] == expected, 'scenario_counts_invalid')
     require(execution.get('complete') is True and type(execution.get('exit_code')) is int and
             execution['exit_code'] == 0 and duration(execution.get('seconds'), 1080), 'execution_incomplete')
     require(cleanup.get('owned_containers_and_tester_removed') is True and
@@ -207,6 +241,10 @@ Path(os.environ['EVIDENCE_DIR'], 'execution.json').write_text(json.dumps({
     'exit_code': int(os.environ['RESULT']), 'seconds': int(os.environ['DURATION']),
     'complete': os.environ['RESULT'] == '0'}))
 PY
+  if [[ "$ACCEPTANCE_MODE" == application ]]; then
+    bash "$0" --cleanup || result=1
+    bash "$0" --verify-evidence || result=1
+  fi
   exit "$result"
 }
 trap record_exit EXIT
@@ -231,10 +269,22 @@ for file in document_storage.py storage_contract.py storage_schema.py gridfs_sto
   cp "backend/$file" "$work/build/backend/"
 done
 cp experiments/mongodb-smoke/{Dockerfile,smoke.py,lifecycle.py,budgets.py,combined.py} "$work/build/experiments/mongodb-smoke/"
+build_args=()
+test_args=()
+resource_args=(--memory 256m --memory-swap 256m --tmpfs /tmp:rw,nosuid,noexec,size=16m,mode=1777)
+if [[ "$ACCEPTANCE_MODE" == application ]]; then
+  # Source allowlist only: no directories, .env, PDFs, caches or local data.
+  cp backend/*.py backend/requirements.txt "$work/build/backend/"
+  cp experiments/mongodb-smoke/application_{acceptance,fixture}.py "$work/build/experiments/mongodb-smoke/"
+  build_args=(--target application)
+  test_args=(--init --env D7_APPLICATION_ACCEPTANCE=1)
+  resource_args=(--memory 768m --memory-swap 768m --tmpfs /tmp:rw,nosuid,noexec,size=64m,mode=1777)
+fi
 # Public source files must remain readable by the image's nonroot test user.
 chmod 644 "$work/build/backend/"*.py "$work/build/experiments/mongodb-smoke/"*
 bash "$0" --sources
 timeout --signal=TERM --kill-after=15s 8m docker build --platform linux/amd64 \
+  "${build_args[@]}" \
   --label "deepdocs.smoke=$TEST_ID" -t "deepdocs-smoke:$TEST_ID" \
   -f "$work/build/experiments/mongodb-smoke/Dockerfile" "$work/build"
 timeout --signal=TERM --kill-after=15s 4m docker pull --platform linux/amd64 "$MONGO_IMAGE"
@@ -282,6 +332,18 @@ docker run -d --name "$TEST_ID" --label "deepdocs.smoke=$TEST_ID" \
 # No published ports, no bridge, no external routes. Test shares only this namespace.
 test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$TEST_ID")" = none
 docker inspect "$TEST_ID" | python3 -c 'import json,sys; c=json.load(sys.stdin)[0]; assert not c["HostConfig"].get("PortBindings"); assert c["HostConfig"]["NetworkMode"] == "none"'
+if [[ "$ACCEPTANCE_MODE" == application ]]; then
+  test "$(docker inspect -f '{{index .Config.Labels "deepdocs.smoke"}}' "$TEST_ID")" = "$TEST_ID"
+  python3 - <<'PY'
+import json, os
+from pathlib import Path
+name = os.environ['TEST_ID']
+p = Path(os.environ['SMOKE_WORK']) / 'd7-owner.json'
+p.write_text(json.dumps(dict(database=name, replica=name, purpose='d7-application-only', network='none')))
+p.chmod(0o444)
+PY
+  test_args+=(--mount "type=bind,src=$work/d7-owner.json,dst=/run/d7-owner.json,readonly")
+fi
 # mongosh must connect before executing the script; bound initial listener wait.
 ready=false
 for i in $(seq 1 30); do
@@ -316,10 +378,10 @@ fi
 # Extra real transactions and bounded conflict waits; job deadline remains 20m.
 sudo chown 10001:10001 "$EVIDENCE_DIR"
 timeout --signal=TERM --kill-after=5s 300s docker run --name "${TEST_ID}_test" \
+  "${test_args[@]}" \
   --label "deepdocs.smoke=$TEST_ID" --network "container:$TEST_ID" \
   --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-  --memory 256m --memory-swap 256m --cpus 1 --pids-limit 64 \
-  --tmpfs /tmp:rw,nosuid,noexec,size=16m \
+  "${resource_args[@]}" --cpus 1 --pids-limit 64 \
   --mount "type=bind,src=$EVIDENCE_DIR,dst=/evidence" \
   --mount "type=bind,src=$work/app.json,dst=/run/app.json,readonly" \
   --mount "type=bind,src=$work/ca.crt,dst=/run/ca.crt,readonly" "deepdocs-smoke:$TEST_ID"

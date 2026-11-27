@@ -1,6 +1,14 @@
 name: Isolated MongoDB replica-set smoke tests
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Acceptance mode (application excludes recovery scenarios)
+        type: choice
+        default: recovery
+        options:
+          - recovery
+          - application
 permissions:
   contents: read
 jobs:
@@ -12,13 +20,19 @@ jobs:
         shell: bash
     env:
       TEST_ID: dd_smoke_${{ github.run_id }}_${{ github.run_attempt }}
+      ACCEPTANCE_MODE: ${{ inputs.mode || 'recovery' }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Build disposable harness and run smoke tests
         timeout-minutes: 18
-        run: bash experiments/mongodb-smoke/run.sh
+        run: |
+          if [[ "$ACCEPTANCE_MODE" == application ]]; then
+            bash experiments/mongodb-smoke/run.sh --application-only
+          else
+            bash experiments/mongodb-smoke/run.sh
+          fi
       - name: Remove only job-owned containers and test image
         if: always()
         timeout-minutes: 2
@@ -46,6 +60,6 @@ jobs:
           path: |
             ${{ runner.temp }}/${{ env.TEST_ID }}_evidence/sources.json
             ${{ runner.temp }}/${{ env.TEST_ID }}_evidence/resources.json
-            ${{ runner.temp }}/${{ env.TEST_ID }}_evidence/recovery.json
+            ${{ runner.temp }}/${{ env.TEST_ID }}_evidence/${{ inputs.mode == 'application' && 'application' || 'recovery' }}.json
             ${{ runner.temp }}/${{ env.TEST_ID }}_evidence/execution.json
             ${{ runner.temp }}/${{ env.TEST_ID }}_evidence/cleanup.json
