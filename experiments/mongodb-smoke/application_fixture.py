@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import socket
 import tempfile
+import time
 from urllib.parse import quote
 
 BACKEND = Path(__file__).resolve().parents[2] / 'backend'
@@ -238,15 +239,41 @@ async def serve(pipe, boundary, entered, release, draining, attempts, scratch):
             app.dependency_overrides.clear()
 
 
+class ReleaseFlag:
+    """Single parent writer; no condition lock or dead-waiter acknowledgement.
+
+    Bounded polling observes explicit state, never assumes work completed after
+    a sleep. Safe even if a reader exits between the parent's ownership checks.
+    """
+    def __init__(self, ctx):
+        self.value = ctx.RawValue('B', 0)
+
+    def set(self):
+        self.value.value = 1
+
+    def is_set(self):
+        return bool(self.value.value)
+
+    def wait(self, seconds):
+        deadline = time.monotonic() + seconds
+        while not self.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.01, remaining))
+        return True
+
+
 class Application:
     def __init__(self, registry, boundary=None):
         ctx = multiprocessing.get_context('spawn')
         self.pipe, remote = ctx.Pipe()
-        self.entered, self.release = ctx.Event(), ctx.Event()
+        self.entered, self.release = ctx.Event(), ReleaseFlag(ctx)
         self.draining = ctx.Event()
         self.attempts = ctx.RawArray('B', len(PROVIDERS))
         self.stopping = self.pipe_closed = self.stopped = False
         self.start_attempted = False
+        self.termination_attempted = False
         self.cleanup_status = 'not_started'
         self.process = ctx.Process(target=child, args=(remote, boundary, self.entered, self.release, self.draining, self.attempts))
         registry.append(self)  # ownership survives even failed startup
@@ -260,6 +287,7 @@ class Application:
             try:
                 if self.process.pid is not None:
                     if self.process.is_alive():
+                        self.termination_attempted = True
                         self.process.terminate()
                     self.process.join(10)
                 self.stopped = self.confirmed_stopped()
@@ -287,6 +315,13 @@ class Application:
     def provider_attempts(self):
         return [name for index, name in enumerate(PROVIDERS) if self.attempts[index]]
 
+    def release_work(self):
+        # Never touch barriers after an attempted abrupt termination. A liveness
+        # check alone cannot make multiprocessing.Event.set safe against exit.
+        if self.termination_attempted or self.confirmed_stopped():
+            return
+        self.release.set()  # lock-free even if the reader exits now
+
     def call(self, **kwargs):
         self.pipe.send(('request', kwargs))
         return self.receive('result')
@@ -305,8 +340,12 @@ class Application:
                     raise AssertionError('Startup identity unresolved; container teardown required')
                 return
             if abrupt:
+                self.termination_attempted = True
                 if self.process.is_alive():
                     self.process.terminate()  # exact fixture-created process only
+            elif self.termination_attempted:
+                # Only handle-based join/exit verification is safe now.
+                pass
             elif self.process.is_alive():
                 self.begin_stop()
                 self.receive('stopped')

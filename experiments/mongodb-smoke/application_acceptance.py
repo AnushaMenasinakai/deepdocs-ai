@@ -4,10 +4,49 @@ Runner prerequisites and unexecuted status: application_acceptance.md.
 """
 import asyncio
 import hashlib
+import json
+import os
 from pathlib import Path
+import time
 import unittest
 
 from application_fixture import Application, database, environment
+
+
+class Evidence:
+    def __init__(self):
+        self.started = time.monotonic()
+        self.failed = False
+        self.value = dict(mode='application', complete=False, progress=[])
+
+    def checkpoint(self, stage, **fields):
+        self.value.update(last_stage=stage, seconds=time.monotonic()-self.started)
+        self.value['progress'].append(dict(stage=stage, seconds=self.value['seconds'], **fields))
+        self.value['progress'] = self.value['progress'][-128:]
+        self.write()
+
+    def write(self):
+        # Same-directory replacement: readers see either complete old JSON or
+        # complete new JSON. Never serialize exception messages or request data.
+        target = Path('/evidence/application.json')
+        try:
+            with target.with_suffix('.tmp').open('w') as stream:
+                json.dump(self.value, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(target.with_suffix('.tmp'), target)
+        except OSError:
+            self.failed = True
+            self.value['complete'] = False
+            print('Application evidence write failed: OSError', flush=True)
+
+
+evidence = None  # spawned application imports must not overwrite parent evidence
+
+
+def checkpoint(stage, **fields):
+    if evidence is not None:
+        evidence.checkpoint(stage, **fields)
 
 
 class ApplicationAcceptance(unittest.TestCase):
@@ -62,13 +101,18 @@ class ApplicationAcceptance(unittest.TestCase):
 
     @staticmethod
     def cleanup_apps(apps):
+        checkpoint('cleanup_start', owners=len(apps))
         failures = []
         for index, app in enumerate(apps):
             try:
-                app.release.set()
+                checkpoint('cleanup_owner_start', owner=index)
+                app.release_work()
                 app.stop()
             except BaseException as error:
                 failures.append((index, app.cleanup_status, type(error).__name__))
+                checkpoint('cleanup_owner_failed', owner=index, error_category=type(error).__name__)
+            else:
+                checkpoint('cleanup_owner_complete', owner=index)
         unresolved = []
         attempts = []
         for index, app in enumerate(apps):
@@ -84,6 +128,8 @@ class ApplicationAcceptance(unittest.TestCase):
                     attempts.append((index, app.provider_attempts()))
             except BaseException as error:
                 failures.append((index, 'provider_evidence_unavailable', type(error).__name__))
+        checkpoint('cleanup_complete', failed=bool(failures or unresolved or attempts),
+                   unresolved=len(unresolved), provider_attempts=bool(attempts))
         if failures or unresolved or attempts:
             raise AssertionError(f'Owned cleanup failures={failures}; unresolved owners={unresolved}; '
                                  f'provider attempts={attempts}; container teardown may be required')
@@ -218,6 +264,7 @@ class ApplicationAcceptance(unittest.TestCase):
     def test_a2_owned_application_interruption_and_reviewed_recovery(self):
         for boundary in ('stored', 'published'):
             with self.subTest(boundary=boundary):
+                checkpoint('a2_boundary_start', boundary=boundary)
                 # Never erase the registry, including failed startup handles.
                 self.require_quiescence()
                 if boundary == 'published':
@@ -235,6 +282,7 @@ class ApplicationAcceptance(unittest.TestCase):
         app.pipe.send(('begin', self.upload_args(self.login(app))))
         app.receive('begun')
         self.assertTrue(app.entered.wait(15), 'Upload did not reach boundary')
+        checkpoint('a2_boundary_reached', boundary=boundary)
         row = self.intent()
         identifier = row['document_id']
         self.original(identifier)
@@ -243,6 +291,7 @@ class ApplicationAcceptance(unittest.TestCase):
         self.assertEqual(self.document() is not None, boundary == 'published')
         held = self.quota()
         app.stop(abrupt=True)
+        checkpoint('a2_writer_stopped', boundary=boundary)
         restarted = self.start()
         self.assertEqual(self.quota(), held)
         identity = IntentIdentity(row['_id'], identifier, self.owner, self.base)
@@ -269,6 +318,7 @@ class ApplicationAcceptance(unittest.TestCase):
         self.committed()
         self.original(identifier)
         self.boundaries.append(boundary)
+        checkpoint('a2_boundary_complete', boundary=boundary)
 
     def test_a3_parser_cancellation_retains_lease_until_child_exit(self):
         app = self.start('parser')
@@ -296,7 +346,7 @@ class ApplicationAcceptance(unittest.TestCase):
         self.assertTrue(app.process.is_alive())
         self.assertTrue(all(Path(p).is_file() for p in paths))
         self.protected_claim(claim)
-        app.release.set()
+        app.release_work()
         app.stop()
         self.assertTrue(all(not Path(p).exists() for p in paths))
         self.original(doc['_id'])
@@ -319,7 +369,7 @@ class ApplicationAcceptance(unittest.TestCase):
         paths = app.receive('leases')
         self.assertTrue(paths)
         self.assertTrue(all(Path(p).is_file() for p in paths))
-        app.release.set()  # test child exits 71; production supervisor must reap it
+        app.release_work()  # test child exits 71; production supervisor must reap it
         app.pipe.send(('finish',))
         self.assertEqual(app.receive('result'), (503, {'detail':
             'Processing outcome could not be confirmed. Service review is required.'}))
@@ -341,20 +391,34 @@ if __name__ == '__main__':
             super().__init__()
             self.rows = []
             self.subtests = []
+        def startTest(self, test):
+            super().startTest(test)
+            checkpoint('test_start', test=test._testMethodName)
+        def stopTest(self, test):
+            super().stopTest(test)
+            checkpoint('test_complete', test=test._testMethodName)
         def addSubTest(self, test, subtest, err):
             super().addSubTest(test, subtest, err)
             self.subtests.append(dict(boundary=subtest.params.get('boundary'),
                                      outcome='passed' if err is None else 'failed'))
+            checkpoint('subtest_complete', boundary=subtest.params.get('boundary'),
+                       outcome='passed' if err is None else 'failed',
+                       error_category=None if err is None else err[0].__name__)
         def addSuccess(self, test):
             super().addSuccess(test)
             self.rows.append({'name': test._testMethodName, 'outcome': 'passed'})
+            checkpoint('test_passed', test=test._testMethodName)
         def addFailure(self, test, err):
             super().addFailure(test, err)
             self.rows.append({'name': str(test.id()).split('.')[-1], 'outcome': 'failed'})
+            checkpoint('test_failed', error_category=err[0].__name__)
         def addError(self, test, err):
             super().addError(test, err)
             self.rows.append({'name': str(test.id()).split('.')[-1], 'outcome': 'error'})
+            checkpoint('test_error', error_category=err[0].__name__)
     started = time.monotonic()
+    evidence = Evidence()
+    checkpoint('initial_incomplete')
     result = EvidenceResult()
     unittest.defaultTestLoader.loadTestsFromTestCase(ApplicationAcceptance).run(result)
     owners = [dict(stopped=a.confirmed_stopped(), provider_attempts=a.provider_attempts())
@@ -382,6 +446,9 @@ if __name__ == '__main__':
                 client.close()
         except Exception:
             report['complete'] = False
-    Path('/evidence/application.json').write_text(json.dumps(report))
+    report['complete'] = report['complete'] and not evidence.failed
+    evidence.value.update(report)
+    checkpoint('suite_complete')
+    report['complete'] = evidence.value['complete'] and not evidence.failed
     print('Application acceptance: ' + ('PASS' if report['complete'] else 'FAIL'))
     sys.exit(0 if report['complete'] else 1)

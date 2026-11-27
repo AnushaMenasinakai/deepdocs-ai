@@ -1,4 +1,40 @@
-# D7 A1–A3 application acceptance (prepared, NOT executed)
+# D7 A1–A3 application acceptance
+
+## D7-P14 targeted timeout correction
+
+Operator-reported Run #9 timed out at the 300-second tester deadline; independent
+container/image cleanup passed. Application acceptance has NOT passed. Earlier
+preparation notes below are historical, not current execution claims.
+
+The parent release barrier now uses a single-writer lock-free shared byte with
+bounded state polling, rather than multiprocessing Event notification. This
+avoids waiting for acknowledgement from a reader terminated during A2. Polling
+does not establish completion; explicit state and owned-process exit checks do.
+Cleanup never releases barriers for confirmed-stopped applications or after any
+termination attempt, including failed startup termination. The attempt marker is
+set before terminate(), even if termination raises. Unresolved owners are retained
+and fail cleanup; only owned-container teardown provides final containment.
+Healthy applications retain graceful drain/release behavior. Provider-attempt
+checks and the suite-lifetime process registry remain unchanged.
+
+The parent writes application.json initially with complete=false and checkpoints
+test starts/outcomes/completions, both A2 boundaries, and per-owner/suite cleanup.
+Each checkpoint contains a bounded progress history, last stage, elapsed time and
+safe exception class names only. No raw messages, credentials, request bodies or
+PDF contents are recorded. A flushed, fsynced same-directory temporary JSON file
+is atomically replaced into application.json; the temporary file is not included
+in the existing artifact allowlist. Evidence-write failures are sticky failures.
+Spawned children do not write this report.
+
+Only completed suite accounting and topology inspection can set complete=true;
+the existing evidence gate still requires all four successes, both A2 boundaries,
+zero failures/errors/skips and verified stopped owners with zero provider attempts.
+A timeout retains the latest incomplete checkpoint when the mount is available.
+Abrupt runner loss, a failed evidence mount, or termination before the first write
+can still prevent evidence retention. No runtime success is claimed by this fix.
+
+Limits remain 768 MiB/no additional swap, 64 MiB scratch, 300-second tester and
+18/20-minute execution/job deadlines. No acceptance run was performed for P14.
 
 These opt-in unittest tests are separate from smoke.py. The existing workflow,
 runner, Dockerfile and twenty primitive recovery scenarios are unchanged. No
